@@ -22,9 +22,9 @@ Configure the following environment variables in **Project → Settings → Envi
 
 ### 🔑 Required Core Variables
 
-| `DATABASE_URL` | Vercel emochipkdb connection string (`postgres://...db.prisma.io:5432/...`) | Sensitive |
-| `DIRECT_URL` | Vercel emochipkdb direct connection string | Sensitive |
-| `POSTGRES_URL` | Vercel emochipkdb connection string | Sensitive |
+| `DATABASE_URL` | Vercel Postgres connection string (`postgresql://...ep-rapid-shadow-ao01x65c-pooler...`) | Sensitive |
+| `DIRECT_URL` | Vercel Postgres unpooled direct connection string | Sensitive |
+| `POSTGRES_URL` | Vercel Postgres connection string | Sensitive |
 | `AUTH_SECRET` | 32-character random hex/base64 string (`openssl rand -base64 32`) | Sensitive |
 | `NEXTAUTH_SECRET` | 32-character random hex/base64 string | Sensitive |
 | `NEXTAUTH_URL` | `https://executivemochi.pk` | Non-sensitive |
