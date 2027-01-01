@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth-context';
-// Address mock data removed — api.customer.getAddresses integration pending
+import { api } from '@/lib/trpc';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -37,7 +37,19 @@ import {
   Building2,
   Star,
 } from 'lucide-react';
-import type { Address } from '@/lib/types';
+type Address = {
+  id: string;
+  label: string | null;
+  fullName: string;
+  phone: string;
+  street: string;
+  apartment: string | null;
+  city: string;
+  province: string;
+  postalCode: string | null;
+  country: string;
+  isDefault: boolean;
+};
 
 const pakistanProvinces = [
   'Punjab',
@@ -58,7 +70,23 @@ const addressLabels = [
 export default function AddressesPage() {
   const router = useRouter();
   const { user, isAuthenticated, isLoading } = useAuth();
-  const [addresses, setAddresses] = useState<Address[]>([]);
+  const utils = api.useUtils();
+  const { data: addresses = [], isLoading: addressesLoading, isError, refetch } =
+    api.customer.getAddresses.useQuery(undefined, { enabled: isAuthenticated });
+  const invalidate = () => utils.customer.getAddresses.invalidate();
+  const addAddress = api.customer.addAddress.useMutation({
+    onSuccess: () => { invalidate(); toast.success('Address added successfully'); setIsDialogOpen(false); resetForm(); },
+    onError: (e) => toast.error(e.message || 'Could not add address'),
+  });
+  const updateAddress = api.customer.updateAddress.useMutation({
+    onSuccess: () => { invalidate(); toast.success('Address updated successfully'); setIsDialogOpen(false); resetForm(); },
+    onError: (e) => toast.error(e.message || 'Could not update address'),
+  });
+  const deleteAddressMutation = api.customer.deleteAddress.useMutation({
+    onSuccess: () => { invalidate(); toast.success('Address deleted'); },
+    onError: (e) => toast.error(e.message || 'Could not delete address'),
+  });
+  const isSaving = addAddress.isPending || updateAddress.isPending;
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingAddress, setEditingAddress] = useState<Address | null>(null);
   const [formData, setFormData] = useState({
@@ -77,7 +105,7 @@ export default function AddressesPage() {
     return null;
   }
 
-  if (isLoading) {
+  if (isLoading || (isAuthenticated && addressesLoading)) {
     return (
       <div className="min-h-[60vh] flex items-center justify-center">
         <div className="animate-pulse text-muted-foreground">Loading...</div>
@@ -109,7 +137,7 @@ export default function AddressesPage() {
     setFormData({
       fullName: address.fullName,
       phone: address.phone,
-      streetAddress: address.streetAddress,
+      streetAddress: address.street,
       apartment: address.apartment || '',
       city: address.city,
       province: address.province,
@@ -127,43 +155,27 @@ export default function AddressesPage() {
       return;
     }
 
+    const payload = {
+      label: formData.label,
+      fullName: formData.fullName.trim(),
+      phone: formData.phone.trim(),
+      street: formData.streetAddress.trim(),
+      apartment: formData.apartment.trim() || undefined,
+      city: formData.city.trim(),
+      province: formData.province,
+      postalCode: formData.postalCode.trim() || undefined,
+    };
     if (editingAddress) {
-      // Update existing address
-      setAddresses(prev => prev.map(a => 
-        a.id === editingAddress.id 
-          ? { ...a, ...formData, country: 'Pakistan' }
-          : a
-      ));
-      toast.success('Address updated successfully');
+      updateAddress.mutate({ id: editingAddress.id, ...payload });
     } else {
-      // Add new address
-      const newAddress: Address = {
-        id: `addr-${Date.now()}`,
-        userId: user?.id,
-        ...formData,
-        country: 'Pakistan',
-        isDefault: addresses.length === 0,
-      };
-      setAddresses(prev => [...prev, newAddress]);
-      toast.success('Address added successfully');
+      addAddress.mutate({ ...payload, country: 'Pakistan', isDefault: addresses.length === 0 });
     }
-
-    setIsDialogOpen(false);
-    resetForm();
   };
 
-  const deleteAddress = (addressId: string) => {
-    setAddresses(prev => prev.filter(a => a.id !== addressId));
-    toast.success('Address deleted');
-  };
+  const deleteAddress = (addressId: string) => deleteAddressMutation.mutate(addressId);
 
-  const setAsDefault = (addressId: string) => {
-    setAddresses(prev => prev.map(a => ({
-      ...a,
-      isDefault: a.id === addressId,
-    })));
-    toast.success('Default address updated');
-  };
+  const setAsDefault = (addressId: string) =>
+    updateAddress.mutate({ id: addressId, isDefault: true });
 
   const getLabelIcon = (label?: string) => {
     const found = addressLabels.find(l => l.value === label);
@@ -310,8 +322,8 @@ export default function AddressesPage() {
                     <Button type="button" variant="outline" onClick={() => setIsDialogOpen(false)}>
                       Cancel
                     </Button>
-                    <Button type="submit">
-                      {editingAddress ? 'Update Address' : 'Add Address'}
+                    <Button type="submit" disabled={isSaving}>
+                      {isSaving ? 'Saving…' : editingAddress ? 'Update Address' : 'Add Address'}
                     </Button>
                   </DialogFooter>
                 </form>
@@ -321,7 +333,15 @@ export default function AddressesPage() {
         </div>
 
         {/* Addresses Grid */}
-        {addresses.length === 0 ? (
+        {isError ? (
+          <Card>
+            <CardContent className="flex flex-col items-center justify-center py-16">
+              <MapPin className="h-16 w-16 text-muted-foreground/50 mb-4" />
+              <h2 className="text-xl font-medium mb-2">Couldn&apos;t load your addresses</h2>
+              <Button variant="outline" onClick={() => refetch()}>Retry</Button>
+            </CardContent>
+          </Card>
+        ) : addresses.length === 0 ? (
           <Card>
             <CardContent className="flex flex-col items-center justify-center py-16">
               <MapPin className="h-16 w-16 text-muted-foreground/50 mb-4" />
@@ -336,7 +356,7 @@ export default function AddressesPage() {
         ) : (
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {addresses.map((address) => {
-              const LabelIcon = getLabelIcon(address.label);
+              const LabelIcon = getLabelIcon(address.label ?? undefined);
               
               return (
                 <Card key={address.id} className={address.isDefault ? 'border-primary' : ''}>
@@ -357,7 +377,7 @@ export default function AddressesPage() {
                   <CardContent className="space-y-4">
                     <div className="text-sm space-y-1">
                       <p className="font-medium">{address.fullName}</p>
-                      <p className="text-muted-foreground">{address.streetAddress}</p>
+                      <p className="text-muted-foreground">{address.street}</p>
                       {address.apartment && (
                         <p className="text-muted-foreground">{address.apartment}</p>
                       )}
@@ -377,26 +397,20 @@ export default function AddressesPage() {
                         Edit
                       </Button>
                       {!address.isDefault && (
-                        <>
-                          <Button 
-                            variant="ghost" 
-                            size="sm"
-                            onClick={() => setAsDefault(address.id)}
-                          >
-                            <Star className="h-4 w-4 mr-1" />
-                            Set Default
-                          </Button>
-                          <Button 
-                            variant="ghost" 
-                            size="sm"
-                            className="text-destructive hover:text-destructive"
-                            onClick={() => deleteAddress(address.id)}
-                          >
-                            <Trash2 className="h-4 w-4 mr-1" />
-                            Delete
-                          </Button>
-                        </>
+                        <Button variant="ghost" size="sm" onClick={() => setAsDefault(address.id)}>
+                          <Star className="h-4 w-4 mr-1" />
+                          Set Default
+                        </Button>
                       )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-destructive hover:text-destructive"
+                        onClick={() => deleteAddress(address.id)}
+                      >
+                        <Trash2 className="h-4 w-4 mr-1" />
+                        Delete
+                      </Button>
                     </div>
                   </CardContent>
                 </Card>

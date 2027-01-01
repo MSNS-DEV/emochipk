@@ -196,10 +196,13 @@ model User {
   phone     String?
   role      UserRole @default(CUSTOMER)
   isActive  Boolean  @default(true)
+  passwordChangedAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   // Relations
+  passwordResetTokens PasswordResetToken[]
+  couponRedemptions CouponRedemption[]
   customerProfile  Customer?
   branchManager    BranchManager?
   orders           Order[]
@@ -442,6 +445,8 @@ model Order {
   totalAmount    Decimal       @db.Decimal(10, 2)
   shippingCost   Decimal       @db.Decimal(10, 2)
   discountAmount Decimal       @db.Decimal(10, 2) @default(0)
+  couponCode     String?
+  couponId       String?
   paymentMethod  PaymentMethod
   paymentStatus  PaymentStatus @default(UNPAID)
   courierService CourierService?
@@ -461,6 +466,8 @@ model Order {
   reviews         Review[]
   trackingEvents      TrackingEvent[]
   paymentTransactions PaymentTransaction[]
+  coupon              Coupon?             @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  couponRedemption    CouponRedemption?
 
   @@map("orders")
 }
@@ -581,6 +588,7 @@ model Address {
   fullName   String
   phone      String
   street     String
+  apartment  String?
   city       String
   province   String
   postalCode String?
@@ -710,3 +718,64 @@ model BankDiscountCampaign {
   @@map("bank_discount_campaigns")
 }
 
+
+// ─────────────────────────────────────────────
+// STORE GAPS: PASSWORD RESET + COUPONS
+// ─────────────────────────────────────────────
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique // SHA-256 of the emailed token; raw token is never stored
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+model Coupon {
+  id              String       @id @default(cuid())
+  code            String       @unique // stored uppercase
+  description     String?
+  discountType    DiscountType @default(PERCENTAGE)
+  discountValue   Decimal      @db.Decimal(10, 2) // 10 = 10% or PKR 10
+  maxDiscountCap  Decimal?     @db.Decimal(10, 2)
+  minSubtotal     Decimal?     @db.Decimal(10, 2)
+  startsAt        DateTime?
+  endsAt          DateTime?
+  isActive        Boolean      @default(true)
+  usageLimit      Int?         // total redemptions; null = unlimited
+  perUserLimit    Int?         // per account / guest email; null = unlimited
+  usedCount       Int          @default(0)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  orders      Order[]
+  redemptions CouponRedemption[]
+
+  @@index([isActive])
+  @@map("coupons")
+}
+
+model CouponRedemption {
+  id             String   @id @default(cuid())
+  couponId       String
+  orderId        String   @unique
+  userId         String?
+  guestEmail     String?  // normalized lowercase, for per-user limits on guest orders
+  discountAmount Decimal  @db.Decimal(10, 2)
+  createdAt      DateTime @default(now())
+
+  coupon Coupon @relation(fields: [couponId], references: [id], onDelete: Restrict)
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([couponId, userId])
+  @@index([couponId, guestEmail])
+  @@map("coupon_redemptions")
+}

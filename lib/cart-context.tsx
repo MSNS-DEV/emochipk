@@ -2,6 +2,8 @@
 
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
 import type { Cart, CartItem } from './types';
+import { api } from './trpc';
+import { evaluateCoupon } from './coupons';
 
 interface CartContextType {
   cart: Cart;
@@ -27,13 +29,43 @@ function createEmptyCart(): Cart {
   };
 }
 
-function calculateTotals(items: CartItem[], couponDiscount = 0, customCouponCode?: string): Partial<Cart> {
+type CouponRuleFields = Pick<
+  Cart,
+  'couponCode' | 'couponDiscountType' | 'couponDiscountValue' | 'couponMaxDiscountCap' | 'couponMinSubtotal'
+>;
+
+/** Re-prices the coupon from its server-issued rule whenever the cart changes. */
+function calculateTotals(items: CartItem[], coupon?: CouponRuleFields): Partial<Cart> {
   const subtotal = items.reduce((s, i) => s + i.totalPrice, 0);
-  const discountAmount = couponDiscount;
-  const couponCode = customCouponCode;
-  const shippingAmount = subtotal >= SHIPPING_THRESHOLD ? 0 : SHIPPING_COST;
+  let discountAmount = 0;
+  if (coupon?.couponCode && coupon.couponDiscountType && coupon.couponDiscountValue) {
+    const result = evaluateCoupon(
+      {
+        code: coupon.couponCode,
+        discountType: coupon.couponDiscountType,
+        discountValue: coupon.couponDiscountValue,
+        maxDiscountCap: coupon.couponMaxDiscountCap ?? null,
+        minSubtotal: coupon.couponMinSubtotal ?? null,
+        isActive: true,
+        usedCount: 0,
+      },
+      subtotal
+    );
+    discountAmount = result.valid ? result.discountAmount : 0;
+  }
+  const shippingAmount = items.length === 0 || subtotal >= SHIPPING_THRESHOLD ? 0 : SHIPPING_COST;
   const total = Math.max(0, subtotal - discountAmount + shippingAmount);
-  return { subtotal, discountAmount, couponCode, shippingAmount, taxAmount: 0, total };
+  return { subtotal, discountAmount, shippingAmount, taxAmount: 0, total };
+}
+
+function couponFields(cart: Cart): CouponRuleFields {
+  return {
+    couponCode: cart.couponCode,
+    couponDiscountType: cart.couponDiscountType,
+    couponDiscountValue: cart.couponDiscountValue,
+    couponMaxDiscountCap: cart.couponMaxDiscountCap,
+    couponMinSubtotal: cart.couponMinSubtotal,
+  };
 }
 
 /**
@@ -49,7 +81,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
     if (stored) {
       try {
         const parsed = JSON.parse(stored) as Cart;
-        setCart({ ...parsed, ...calculateTotals(parsed.items, parsed.discountAmount) });
+        // Drop legacy stored coupons that carry no server-issued rule.
+        const restored = parsed.couponDiscountType ? parsed : { ...parsed, couponCode: undefined };
+        setCart({ ...restored, ...calculateTotals(restored.items, couponFields(restored)) });
       } catch {
         localStorage.removeItem('mochi_cart');
       }
@@ -92,14 +126,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
         };
         items = [...prev.items, newItem];
       }
-      return { ...prev, items, ...calculateTotals(items, prev.discountAmount), updatedAt: new Date() };
+      return { ...prev, items, ...calculateTotals(items, couponFields(prev)), updatedAt: new Date() };
     });
   }, []);
 
   const removeFromCart = useCallback((itemId: string) => {
     setCart((prev) => {
       const items = prev.items.filter((i) => i.id !== itemId);
-      return { ...prev, items, ...calculateTotals(items, prev.discountAmount), updatedAt: new Date() };
+      return { ...prev, items, ...calculateTotals(items, couponFields(prev)), updatedAt: new Date() };
     });
   }, []);
 
@@ -107,7 +141,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
     if (quantity < 1) return;
     setCart((prev) => {
       const items = prev.items.map((i) => i.id === itemId ? { ...i, quantity, totalPrice: i.unitPrice * quantity } : i);
-      return { ...prev, items, ...calculateTotals(items, prev.discountAmount), updatedAt: new Date() };
+      return { ...prev, items, ...calculateTotals(items, couponFields(prev)), updatedAt: new Date() };
     });
   }, []);
 
@@ -116,20 +150,43 @@ export function CartProvider({ children }: { children: ReactNode }) {
     localStorage.removeItem('mochi_cart');
   }, []);
 
+  const validateCoupon = api.coupon.validate.useMutation();
+
   const applyCoupon = useCallback(async (code: string): Promise<{ success: boolean; error?: string }> => {
-    await new Promise((r) => setTimeout(r, 400));
-    const coupons: Record<string, number> = { WELCOME10: 0.10, MOCHI20: 0.20, EID500: 500 };
-    const discount = coupons[code.toUpperCase()];
-    if (!discount) return { success: false, error: 'Invalid coupon code' };
-    setCart((prev) => {
-      const amount = discount < 1 ? Math.round(prev.subtotal * discount) : discount;
-      return { ...prev, ...calculateTotals(prev.items, amount), couponCode: code.toUpperCase(), updatedAt: new Date() };
-    });
-    return { success: true };
-  }, []);
+    const items = cart.items
+      .filter((i) => i.variantId && !i.variantId.startsWith('item-'))
+      .map((i) => ({ variantId: i.variantId, quantity: i.quantity }));
+    if (items.length === 0) return { success: false, error: 'Your cart is empty' };
+    try {
+      const result = await validateCoupon.mutateAsync({ code, items });
+      setCart((prev) => {
+        const rule: CouponRuleFields = {
+          couponCode: result.code,
+          couponDiscountType: result.discountType,
+          couponDiscountValue: result.discountValue,
+          couponMaxDiscountCap: result.maxDiscountCap,
+          couponMinSubtotal: result.minSubtotal,
+        };
+        return { ...prev, ...rule, ...calculateTotals(prev.items, rule), updatedAt: new Date() };
+      });
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : 'Invalid coupon code' };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cart.items]);
 
   const removeCoupon = useCallback(() => {
-    setCart((prev) => ({ ...prev, ...calculateTotals(prev.items, 0), couponCode: undefined, updatedAt: new Date() }));
+    setCart((prev) => ({
+      ...prev,
+      couponCode: undefined,
+      couponDiscountType: undefined,
+      couponDiscountValue: undefined,
+      couponMaxDiscountCap: undefined,
+      couponMinSubtotal: undefined,
+      ...calculateTotals(prev.items),
+      updatedAt: new Date(),
+    }));
   }, []);
 
   const itemCount = cart.items.reduce((s, i) => s + i.quantity, 0);

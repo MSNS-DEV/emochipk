@@ -130,6 +130,10 @@ export interface Cart {
   taxAmount: number;
   total: number;
   couponCode?: string;
+  couponDiscountType?: 'PERCENTAGE' | 'FIXED_AMOUNT';
+  couponDiscountValue?: number;
+  couponMaxDiscountCap?: number | null;
+  couponMinSubtotal?: number | null;
   createdAt: Date;
   updatedAt: Date;
 }
