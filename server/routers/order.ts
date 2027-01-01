@@ -9,7 +9,6 @@ import {
 } from "@/server/trpc";
 import type { Prisma } from "@prisma/client";
 import { sendMetaEvents, buildUserData, nowSeconds } from "@/lib/meta-capi";
-import { isPaymentMethodEnabled } from "@/lib/payment/methods";
 import { isSafepayConfigured } from "@/lib/payment/safepay";
 import {
   enqueueCustomerNotification,
@@ -18,6 +17,11 @@ import {
 import { eventForOrderStatus } from "@/lib/whatsapp/templates";
 import { validateCouponForSubtotal } from "@/server/coupons";
 import { actorFromSession, diffFields, writeAudit } from "@/lib/audit";
+import {
+  computeOrderTotal,
+  initialOrderPaymentState,
+  isPaymentMethodEnabled,
+} from "@/lib/payment/methods";
 
 const ShippingAddressSchema = z.object({
   fullName: z.string().min(1).max(100),
@@ -69,18 +73,20 @@ const OrderCreateSchema = z.object({
 export const orderRouter = createTRPCRouter({
   /** Place a new order — atomic transaction (FR-ORD-06, NFR-REL-03) */
   create: publicProcedure.input(OrderCreateSchema).mutation(async ({ ctx, input }) => {
-    const userId = ctx.session?.user?.id ?? null;
-
-    // Phase 1 payment gating: only methods with a live gateway may create
-    // an order. Wallet/Raast labels have no gateway yet and must not create
-    // UNPAID orders nobody collects (enable via PAYMENTS_ENABLED_METHODS
-    // only after the gateway is proven live).
+    // Payment-method gating: only methods with a live collection flow may
+    // create an order. JazzCash/Easypaisa/Raast/store credit/loyalty have
+    // no gateway yet and must not create UNPAID orders nobody collects;
+    // enable a method only after its gateway is proven live (per-method
+    // flag, and PAYMENTS_ENABLED_METHODS allowlist when set — see
+    // lib/payment/methods.ts and docs/payments/overview.md).
     if (!isPaymentMethodEnabled(input.paymentMethod)) {
       throw new TRPCError({
         code: "BAD_REQUEST",
         message: `${input.paymentMethod} payments are not available yet. Please choose Cash on Delivery or Card.`,
       });
     }
+    const userId = ctx.session?.user?.id ?? null;
+
     if (
       input.paymentMethod === "CARD" &&
       process.env.NODE_ENV === "production" &&
@@ -233,10 +239,14 @@ export const orderRouter = createTRPCRouter({
             guestEmail: !userId ? (input.guestEmail ?? input.shippingAddress.phone) : null,
             guestPhone: !userId ? (input.guestPhone ?? input.shippingAddress.phone) : null,
             branchId: fulfillmentBranchId,
-            status: input.paymentMethod === "COD" ? "PENDING_VERIFICATION" : "PENDING",
+            ...initialOrderPaymentState(input.paymentMethod),
             paymentMethod: input.paymentMethod,
-            paymentStatus: input.paymentMethod === "COD" ? "COD_PENDING_COLLECTION" : "UNPAID",
-            totalAmount: Math.max(0, subtotal - safeDiscount + shippingCost),
+            totalAmount: computeOrderTotal({
+              subtotal,
+              discountAmount: safeDiscount,
+              shippingCost,
+              paymentMethod: input.paymentMethod,
+            }),
             shippingCost,
             discountAmount: safeDiscount,
             couponCode,
