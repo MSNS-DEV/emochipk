@@ -6,7 +6,7 @@ import { signOut, useSession } from 'next-auth/react';
 import { redirect } from 'next/navigation';
 import {
   LayoutDashboard, Package, Building2, Boxes, ShoppingCart,
-  Users, RotateCcw, Star, Bell, LogOut, Menu, X, ChevronDown,
+  Users, RotateCcw, Star, Bell, TicketPercent, LogOut, Menu, X, ChevronDown,
   TrendingUp, AlertTriangle,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -24,6 +24,7 @@ const navItems = [
   { href: '/admin/returns', label: 'Returns', icon: RotateCcw },
   { href: '/admin/reviews', label: 'Reviews', icon: Star },
   { href: '/admin/settings/notifications', label: 'Notifications', icon: Bell },
+  { href: '/admin/coupons', label: 'Coupons', icon: TicketPercent },
 ];
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {

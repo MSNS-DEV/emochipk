@@ -49,6 +49,22 @@ export const authOptions: NextAuthOptions = {
       if (user) {
         token.id = user.id;
         token.role = user.role;
+        return token;
+      }
+      if (token.id) {
+        const dbUser = await db.user.findUnique({
+          where: { id: token.id as string },
+          select: { isActive: true, passwordChangedAt: true, role: true },
+        });
+        const issuedAtMs = typeof token.iat === "number" ? token.iat * 1000 : 0;
+        if (
+          !dbUser ||
+          !dbUser.isActive ||
+          (dbUser.passwordChangedAt && dbUser.passwordChangedAt.getTime() > issuedAtMs)
+        ) {
+          return { ...token, id: undefined, role: undefined } as unknown as typeof token;
+        }
+        token.role = dbUser.role;
       }
       return token;
     },

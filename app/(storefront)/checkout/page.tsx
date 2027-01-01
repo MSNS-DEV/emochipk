@@ -126,6 +126,27 @@ export default function CheckoutPage() {
   // Fetch active branches for order placement
   const { data: branches } = api.branch.getAll.useQuery();
 
+  // Prefill shipping from the customer's saved default address (once).
+  const { data: savedAddresses } = api.customer.getAddresses.useQuery(undefined, { enabled: !!user });
+  const [addressPrefilled, setAddressPrefilled] = useState(false);
+  useEffect(() => {
+    if (addressPrefilled || !savedAddresses?.length) return;
+    const def = savedAddresses.find((a) => a.isDefault) ?? savedAddresses[0];
+    const [firstName, ...rest] = def.fullName.split(' ');
+    setFormData((prev) => ({
+      ...prev,
+      firstName: prev.firstName || firstName,
+      lastName: prev.lastName || rest.join(' '),
+      phone: prev.phone || def.phone,
+      address: prev.address || def.street,
+      apartment: prev.apartment || def.apartment || '',
+      city: prev.city || def.city,
+      province: prev.province || def.province,
+      postalCode: prev.postalCode || def.postalCode || '',
+    }));
+    setAddressPrefilled(true);
+  }, [savedAddresses, addressPrefilled]);
+
   const createOrder = api.order.create.useMutation({
     onSuccess: (order) => {
       if (paymentMethod === 'CARD') {
@@ -198,7 +219,8 @@ export default function CheckoutPage() {
       notes: formData.notes || undefined,
       whatsappOptIn,
       couponCode: cart.couponCode || undefined,
-      discountAmount: (cart.discountAmount || 0) + appliedBankDiscount,
+      // Server recomputes the coupon discount; bank BIN discount is handled in the payment flow.
+      discountAmount: cart.discountAmount || 0,
       shippingCost: cart.shippingAmount,
       items,
       // Guest contact info (used when not logged in)

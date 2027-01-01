@@ -16,6 +16,7 @@ import {
   enqueueStaffNewOrderAlert,
 } from "@/lib/whatsapp/notify";
 import { eventForOrderStatus } from "@/lib/whatsapp/templates";
+import { validateCouponForSubtotal } from "@/server/coupons";
 
 const ShippingAddressSchema = z.object({
   fullName: z.string().min(1).max(100),
@@ -63,11 +64,6 @@ const OrderCreateSchema = z.object({
   eventSourceUrl: z.string().optional(),
 });
 
-const VALID_COUPONS: Record<string, { type: "percent" | "fixed"; value: number }> = {
-  WELCOME10: { type: "percent", value: 0.10 },
-  MOCHI20: { type: "percent", value: 0.20 },
-  EID500: { type: "fixed", value: 500 },
-};
 
 export const orderRouter = createTRPCRouter({
   /** Place a new order — atomic transaction (FR-ORD-06, NFR-REL-03) */
@@ -185,28 +181,28 @@ export const orderRouter = createTRPCRouter({
       return { variantId, quantity, unitPrice, subtotal: itemTotal };
     });
 
-    // Server-side coupon verification: prevents arbitrary client discount injection
-    let verifiedDiscount = 0;
+    // Server-side coupon verification against the DB coupon engine.
+    // input.discountAmount is ignored (kept in the schema for compatibility):
+    // the discount is always recomputed here, so a client cannot inject one.
+    // NOTE: bank BIN discount is not folded in here — see payment flow.
+    let couponId: string | null = null;
+    let couponCode: string | null = null;
+    let safeDiscount = 0;
     if (input.couponCode) {
-      const code = input.couponCode.trim().toUpperCase();
-      const promo = VALID_COUPONS[code];
-      if (!promo) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid coupon code." });
-      }
-      verifiedDiscount =
-        promo.type === "percent"
-          ? Math.round(subtotal * promo.value)
-          : Math.min(promo.value, subtotal);
+      const { coupon, discountAmount } = await validateCouponForSubtotal(
+        ctx.db,
+        input.couponCode,
+        subtotal,
+        { userId, guestEmail: input.guestEmail ?? null }
+      );
+      couponId = coupon.id;
+      couponCode = coupon.code;
+      safeDiscount = discountAmount;
     }
-
-    // If no valid coupon was provided, discount must be 0
-    const safeDiscount = input.couponCode
-      ? Math.min(input.discountAmount > 0 ? input.discountAmount : verifiedDiscount, verifiedDiscount)
-      : 0;
 
     // Standard shipping rule: Free shipping for orders >= 5,000 PKR, else 250 PKR
     const shippingCost = subtotal >= 5000 ? 0 : 250;
-    const totalAmount = Math.max(0, subtotal - safeDiscount + shippingCost);
+    // totalAmount is computed inside the transaction after the coupon claim.
 
     // 4. Generate order number
     const orderNumber = `EM-${Date.now().toString(36).toUpperCase()}`;
@@ -214,6 +210,20 @@ export const orderRouter = createTRPCRouter({
     // ── Step 1: run atomic DB transaction for order and inventory ────────
     const order = await ctx.db.$transaction(
       async (tx) => {
+        // Claim the coupon atomically: advisory lock serializes redemptions
+        // of this coupon so usage/per-user limits hold under concurrency.
+        if (couponId) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${couponId}))`;
+          const { discountAmount } = await validateCouponForSubtotal(tx, couponCode!, subtotal, {
+            userId,
+            guestEmail: input.guestEmail ?? null,
+          });
+          safeDiscount = discountAmount;
+          await tx.coupon.update({
+            where: { id: couponId },
+            data: { usedCount: { increment: 1 } },
+          });
+        }
         // Create order
         const createdOrder = await tx.order.create({
           data: {
@@ -225,9 +235,11 @@ export const orderRouter = createTRPCRouter({
             status: input.paymentMethod === "COD" ? "PENDING_VERIFICATION" : "PENDING",
             paymentMethod: input.paymentMethod,
             paymentStatus: input.paymentMethod === "COD" ? "COD_PENDING_COLLECTION" : "UNPAID",
-            totalAmount,
+            totalAmount: Math.max(0, subtotal - safeDiscount + shippingCost),
             shippingCost,
             discountAmount: safeDiscount,
+            couponCode,
+            couponId,
             notes: input.notes,
             whatsappOptIn: input.whatsappOptIn,
             items: { create: orderItems },
@@ -274,6 +286,18 @@ export const orderRouter = createTRPCRouter({
               type: "SALE",
               referenceId: createdOrder.id,
               ...(userId ? { userId } : {}),
+            },
+          });
+        }
+
+        if (couponId) {
+          await tx.couponRedemption.create({
+            data: {
+              couponId,
+              orderId: createdOrder.id,
+              userId: userId ?? null,
+              guestEmail: userId ? null : (input.guestEmail?.trim().toLowerCase() ?? null),
+              discountAmount: safeDiscount,
             },
           });
         }
@@ -381,7 +405,7 @@ export const orderRouter = createTRPCRouter({
 
   /** Customer's own orders */
   getMyOrders: protectedProcedure
-    .input(z.object({ page: z.number().default(1), pageSize: z.number().default(10) }))
+    .input(z.object({ page: z.number().int().min(1).default(1), pageSize: z.number().int().min(1).max(50).default(10) }))
     .query(async ({ ctx, input }) => {
       const userId = ctx.session.user.id;
       const [total, items] = await Promise.all([
@@ -639,6 +663,17 @@ export const orderRouter = createTRPCRouter({
           where: { id: input.orderId },
           data: { status: "CANCELLED", notes: input.reason },
         });
+
+        // Release the coupon redemption so usage limits reflect live orders.
+        if (order.couponId) {
+          const released = await tx.couponRedemption.deleteMany({ where: { orderId: order.id } });
+          if (released.count > 0) {
+            await tx.coupon.updateMany({
+              where: { id: order.couponId, usedCount: { gt: 0 } },
+              data: { usedCount: { decrement: 1 } },
+            });
+          }
+        }
 
         // Release inventory correctly according to how it was deducted
         for (const item of order.items) {
