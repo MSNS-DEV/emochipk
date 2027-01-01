@@ -204,13 +204,23 @@ async function main() {
 
   // 2. Upsert Admin & Manager Users
   console.log('Upserting Users...');
-  const adminHash = await bcrypt.hash('Admin@12345', 10);
-  const bmHash = await bcrypt.hash('Manager@12345', 10);
+  // Phase 1 security: passwords only from env, never hardcoded or logged.
+  // Existing users are untouched (ON CONFLICT DO NOTHING below).
+  const seedAdminPassword = process.env.SEED_ADMIN_PASSWORD;
+  const seedBmPassword = process.env.SEED_BRANCH_MANAGER_PASSWORD;
+  if (!seedAdminPassword || seedAdminPassword.length < 12 ||
+      !seedBmPassword || seedBmPassword.length < 12) {
+    throw new Error(
+      'SEED_ADMIN_PASSWORD and SEED_BRANCH_MANAGER_PASSWORD (min 12 chars each) are required to seed users.'
+    );
+  }
+  const adminHash = await bcrypt.hash(seedAdminPassword, 12);
+  const bmHash = await bcrypt.hash(seedBmPassword, 12);
 
   await client.query(`
     INSERT INTO users (id, email, password, name, role, "isActive", "createdAt", "updatedAt")
     VALUES ('user-admin-01', 'admin@executivemochi.pk', $1, 'Admin', 'ADMIN', true, NOW(), NOW())
-    ON CONFLICT (email) DO UPDATE SET password = EXCLUDED.password;
+    ON CONFLICT (email) DO NOTHING;
   `, [adminHash]);
 
   const bmRes = await client.query(`

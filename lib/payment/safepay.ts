@@ -57,6 +57,11 @@ const CHECKOUT_URL =
     ? 'https://getsafepay.com/checkout/pay'
     : 'https://sandbox.api.getsafepay.com/checkout/pay';
 
+/** True when Safepay credentials are present in the tenant environment. */
+export function isSafepayConfigured(): boolean {
+  return Boolean(process.env.SAFEPAY_API_KEY);
+}
+
 export class SafepayService {
   /**
    * Initializes a payment session on Safepay and returns the checkout token & redirect URL.
