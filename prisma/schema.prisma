@@ -833,3 +833,108 @@ model CouponRedemption {
   @@index([couponId, guestEmail])
   @@map("coupon_redemptions")
 }
+
+// ─────────────────────────────────────────────
+// AUDIT / RECONCILIATION
+// NotificationSettings + NotificationLog live in the Phase 1 WhatsApp block
+// above (merged from master); the audit/notification-log viewer reads them.
+// ─────────────────────────────────────────────
+
+enum AuditActorType {
+  USER
+  SYSTEM
+  WEBHOOK
+}
+
+model AuditLog {
+  id         String         @id @default(cuid())
+  actorType  AuditActorType @default(USER)
+  actorId    String? // User.id when actorType=USER; no FK so history survives user deletion
+  actorRole  String? // role snapshot at time of action
+  source     String? // tRPC procedure / webhook / cron name
+  action     String // order.status_change | user.update | reconciliation.resolve | ...
+  entityType String // Order | Product | User | ReconciliationItem | ...
+  entityId   String
+  before     Json? // redacted, changed fields only
+  after      Json?
+  reason     String?
+  requestId  String?
+  createdAt  DateTime       @default(now())
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+enum ReconKind {
+  GATEWAY
+  COD_COURIER
+  STORE_CREDIT
+  INTERNAL
+}
+
+enum ReconRunStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum ReconSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum ReconItemStatus {
+  OPEN
+  RESOLVED
+  IGNORED
+}
+
+model ReconciliationRun {
+  id          String         @id @default(cuid())
+  kind        ReconKind      @default(INTERNAL)
+  source      String         @default("internal") // internal | safepay | postex | manual-csv
+  periodFrom  DateTime
+  periodTo    DateTime
+  status      ReconRunStatus @default(RUNNING)
+  totals      Json           @default("{}") // counts + expected/actual/variance in minor units
+  createdById String? // null = cron/system
+  createdAt   DateTime       @default(now())
+  completedAt DateTime?
+
+  items ReconciliationItem[]
+
+  @@index([kind, createdAt])
+  @@map("reconciliation_runs")
+}
+
+model ReconciliationItem {
+  id             String          @id @default(cuid())
+  runId          String?
+  checkType      String // amount_mismatch | cod_unremitted | duplicate_paid | ...
+  severity       ReconSeverity   @default(WARNING)
+  orderId        String?
+  transactionId  String?
+  entityType     String? // Order | PaymentTransaction | StoreCredit
+  entityId       String?
+  expectedMinor  Int? // PKR paisa
+  actualMinor    Int?
+  currency       String          @default("PKR")
+  detail         Json? // order number, courier, AWB, ages — no secrets/PII
+  status         ReconItemStatus @default(OPEN)
+  resolvedById   String?
+  resolvedAt     DateTime?
+  resolutionNote String?
+  dedupeKey      String          @unique // checkType + entity; re-runs never duplicate/reopen
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  run ReconciliationRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  @@index([status, severity, createdAt])
+  @@index([orderId])
+  @@index([checkType, status])
+  @@map("reconciliation_items")
+}

@@ -14,6 +14,7 @@ import { googleMerchantRouter } from "./routers/google-merchant";
 import { paymentRouter } from "./routers/payment";
 import { notificationRouter } from "./routers/notification";
 import { couponRouter } from "./routers/coupon";
+import { opsRouter } from "./routers/ops";
 
 /**
  * Root tRPC Router — merges all sub-routers.
@@ -35,6 +36,7 @@ export const appRouter = createTRPCRouter({
   payment: paymentRouter,
   notification: notificationRouter,
   coupon: couponRouter,
+  ops: opsRouter,
 });
 
 export type AppRouter = typeof appRouter;

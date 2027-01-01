@@ -16,6 +16,7 @@ import {
 } from "@/lib/whatsapp/notify";
 import { eventForOrderStatus } from "@/lib/whatsapp/templates";
 import { validateCouponForSubtotal } from "@/server/coupons";
+import { actorFromSession, diffFields, writeAudit } from "@/lib/audit";
 import {
   computeOrderTotal,
   initialOrderPaymentState,
@@ -588,10 +589,27 @@ export const orderRouter = createTRPCRouter({
       }
 
       const { orderId, status, ...data } = input;
-      const updated = await ctx.db.order.update({
-        where: { id: orderId },
-        data: { status, ...data },
-        include: { shippingAddress: true },
+      const updated = await ctx.db.$transaction(async (tx) => {
+        const updatedOrder = await tx.order.update({
+          where: { id: orderId },
+          data: { status, ...data },
+          include: { shippingAddress: true },
+        });
+        const diff = diffFields(
+          order as unknown as Record<string, unknown>,
+          updatedOrder as unknown as Record<string, unknown>,
+          ["status", "awbNumber", "courierService", "trackingNumber"]
+        );
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "order.updateStatus",
+          action: "order.status_change",
+          entityType: "Order",
+          entityId: orderId,
+          before: { orderNumber: order.orderNumber, ...diff.before },
+          after: diff.after,
+        });
+        return updatedOrder;
       });
 
       // Phase 1 WhatsApp tracking notification (enqueue only, non-blocking).
@@ -672,6 +690,16 @@ export const orderRouter = createTRPCRouter({
         await tx.order.update({
           where: { id: input.orderId },
           data: { status: "CANCELLED", notes: input.reason },
+        });
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "order.cancel",
+          action: "order.cancel",
+          entityType: "Order",
+          entityId: order.id,
+          before: { orderNumber: order.orderNumber, status: order.status },
+          after: { status: "CANCELLED" },
+          reason: input.reason ?? null,
         });
 
         // Release the coupon redemption so usage limits reflect live orders.

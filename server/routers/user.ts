@@ -10,6 +10,7 @@ import {
   PASSWORD_RESET_MAX_PER_HOUR,
 } from "@/lib/password-reset";
 import { sendPasswordResetEmail } from "@/server/password-reset-email";
+import { actorFromSession, diffFields, writeAudit } from "@/lib/audit";
 
 export const userRouter = createTRPCRouter({
   /** Public registration — creates User + Customer profile (FR-CRM-01) */
@@ -199,9 +200,20 @@ export const userRouter = createTRPCRouter({
         throw new TRPCError({ code: "CONFLICT", message: "Email is already in use." });
       }
       const hashed = await bcrypt.hash(input.password, 12);
-      return ctx.db.user.create({
-        data: { ...input, email: sanitizedEmail, password: hashed },
-        select: { id: true, name: true, email: true, role: true, createdAt: true },
+      return ctx.db.$transaction(async (tx) => {
+        const created = await tx.user.create({
+          data: { ...input, email: sanitizedEmail, password: hashed },
+          select: { id: true, name: true, email: true, role: true, createdAt: true },
+        });
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "user.create",
+          action: "user.create",
+          entityType: "User",
+          entityId: created.id,
+          after: { email: created.email, role: created.role },
+        });
+        return created;
       });
     }),
 
@@ -235,19 +247,40 @@ export const userRouter = createTRPCRouter({
         }
       }
 
-      return ctx.db.user.update({
+      const before = await ctx.db.user.findUniqueOrThrow({
         where: { id },
-        data,
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          role: true,
-          isActive: true,
-          createdAt: true,
-          updatedAt: true,
-        },
+        select: { name: true, phone: true, role: true, isActive: true },
+      });
+      return ctx.db.$transaction(async (tx) => {
+        const updated = await tx.user.update({
+          where: { id },
+          data,
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            role: true,
+            isActive: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+        });
+        const diff = diffFields(
+          before as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ["name", "phone", "role", "isActive"]
+        );
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "user.update",
+          action: "user.update",
+          entityType: "User",
+          entityId: id,
+          before: diff.before,
+          after: diff.after,
+        });
+        return updated;
       });
     }),
 });
