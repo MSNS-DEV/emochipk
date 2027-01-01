@@ -10,6 +10,7 @@ import {
 import type { Prisma } from "@prisma/client";
 import { sendMetaEvents, buildUserData, nowSeconds } from "@/lib/meta-capi";
 import { validateCouponForSubtotal } from "@/server/coupons";
+import { actorFromSession, diffFields, writeAudit } from "@/lib/audit";
 
 const ShippingAddressSchema = z.object({
   fullName: z.string().min(1).max(100),
@@ -520,9 +521,26 @@ export const orderRouter = createTRPCRouter({
       }
 
       const { orderId, status, ...data } = input;
-      return ctx.db.order.update({
-        where: { id: orderId },
-        data: { status, ...data },
+      return ctx.db.$transaction(async (tx) => {
+        const updated = await tx.order.update({
+          where: { id: orderId },
+          data: { status, ...data },
+        });
+        const diff = diffFields(
+          order as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ["status", "awbNumber", "courierService", "trackingNumber"]
+        );
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "order.updateStatus",
+          action: "order.status_change",
+          entityType: "Order",
+          entityId: orderId,
+          before: { orderNumber: order.orderNumber, ...diff.before },
+          after: diff.after,
+        });
+        return updated;
       });
     }),
 
@@ -578,6 +596,16 @@ export const orderRouter = createTRPCRouter({
         await tx.order.update({
           where: { id: input.orderId },
           data: { status: "CANCELLED", notes: input.reason },
+        });
+        await writeAudit(tx as never, {
+          ...actorFromSession(ctx.session),
+          source: "order.cancel",
+          action: "order.cancel",
+          entityType: "Order",
+          entityId: order.id,
+          before: { orderNumber: order.orderNumber, status: order.status },
+          after: { status: "CANCELLED" },
+          reason: input.reason ?? null,
         });
 
         // Release the coupon redemption so usage limits reflect live orders.
