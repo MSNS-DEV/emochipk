@@ -23,6 +23,7 @@ import { useAuth } from '@/lib/auth-context';
 import { formatPrice } from '@/lib/data';
 import { api } from '@/lib/trpc';
 import { useMetaPixel } from '@/hooks/use-meta-pixel';
+import { COD_FEE_PKR, isPaymentMethodEnabled } from '@/lib/payment/methods';
 
 /** Read a cookie value by name (client-side only) */
 function getCookie(name: string): string {
@@ -43,16 +44,39 @@ const pakistanProvinces = [
 
 type PaymentMethodId = 'COD' | 'JAZZCASH' | 'EASYPAISA' | 'RAAST' | 'CARD';
 
-// Phase 1: JazzCash/Easypaisa/Raast have no live gateway yet — shown as
-// "Coming soon" and disabled (the server also rejects them) so customers
-// cannot place an unpaid wallet order nobody collects.
-const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCard; description: string; disabled?: boolean }[] = [
+// Only methods backed by a live collection flow are selectable. JazzCash /
+// Easypaisa / Raast have no live gateway yet, so they are shown as
+// "Coming soon" and disabled (Phase 1) until their
+// NEXT_PUBLIC_PAYMENT_ENABLE_* flag is "true", which makes them selectable
+// with their real description (the server enforces the same gate, plus the
+// PAYMENTS_ENABLED_METHODS allowlist when set). Env values are passed
+// explicitly: dynamic process.env[name] lookups are not inlined client-side.
+const paymentMethodEnv = {
+  NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH,
+  NEXT_PUBLIC_PAYMENT_ENABLE_EASYPAISA: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_EASYPAISA,
+  NEXT_PUBLIC_PAYMENT_ENABLE_RAAST: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_RAAST,
+};
+
+const paymentMethods: {
+  id: PaymentMethodId;
+  name: string;
+  icon: typeof CreditCard;
+  description: string;
+  enabledDescription?: string;
+  disabled?: boolean;
+}[] = [
   { id: 'COD', name: 'Cash on Delivery', icon: Banknote, description: 'Pay when you receive your order' },
   { id: 'CARD', name: 'Credit / Debit Card', icon: CreditCard, description: 'Visa, Mastercard via Safepay' },
-  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Coming soon', disabled: true },
-  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Coming soon', disabled: true },
-  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Coming soon', disabled: true },
+  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Coming soon', enabledDescription: 'Pay with JazzCash mobile wallet', disabled: true },
+  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Coming soon', enabledDescription: 'Pay with EasyPaisa mobile wallet', disabled: true },
+  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Coming soon', enabledDescription: 'Instant bank-to-bank transfer', disabled: true },
 ];
+
+const visiblePaymentMethods = paymentMethods.map((m) =>
+  isPaymentMethodEnabled(m.id, paymentMethodEnv)
+    ? { ...m, disabled: false, description: m.enabledDescription ?? m.description }
+    : m
+);
 
 export default function CheckoutPage() {
   const router = useRouter();
@@ -396,7 +420,7 @@ export default function CheckoutPage() {
                   onValueChange={(value) => setPaymentMethod(value as PaymentMethodId)}
                   className="grid gap-3"
                 >
-                  {paymentMethods.map((method) => (
+                  {visiblePaymentMethods.map((method) => (
                     <label
                       key={method.id}
                       aria-disabled={method.disabled || undefined}
@@ -478,7 +502,7 @@ export default function CheckoutPage() {
 
                 {paymentMethod === 'COD' && (
                   <p className="mt-4 p-3 rounded-lg bg-amber-50 text-amber-800 text-sm dark:bg-amber-900/20 dark:text-amber-200">
-                    A verification call will be made before dispatch to confirm your order. PKR 50 COD fee applies.
+                    A verification call will be made before dispatch to confirm your order. PKR {COD_FEE_PKR} COD fee applies.
                   </p>
                 )}
 
@@ -518,7 +542,7 @@ export default function CheckoutPage() {
                   ) : paymentMethod === 'CARD' ? (
                     `Proceed to Card Payment — ${formatPrice(Math.max(0, cart.total - appliedBankDiscount))}`
                   ) : (
-                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? 50 : 0))}`
+                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0))}`
                   )}
                 </Button>
                 <p className="text-xs text-center text-muted-foreground mt-3 flex items-center justify-center gap-1">
@@ -611,7 +635,7 @@ export default function CheckoutPage() {
                 {paymentMethod === 'COD' && (
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">COD Fee</span>
-                    <span>{formatPrice(50)}</span>
+                    <span>{formatPrice(COD_FEE_PKR)}</span>
                   </div>
                 )}
               </div>
@@ -620,7 +644,7 @@ export default function CheckoutPage() {
 
               <div className="flex justify-between text-lg font-semibold mb-6">
                 <span>Total</span>
-                <span>{formatPrice(Math.max(0, cart.total + (paymentMethod === 'COD' ? 50 : 0) - appliedBankDiscount))}</span>
+                <span>{formatPrice(Math.max(0, cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0) - appliedBankDiscount))}</span>
               </div>
 
               {/* Submit Button (Desktop) */}
@@ -637,7 +661,7 @@ export default function CheckoutPage() {
                   ) : paymentMethod === 'CARD' ? (
                     `Proceed to Card Payment — ${formatPrice(Math.max(0, cart.total - appliedBankDiscount))}`
                   ) : (
-                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? 50 : 0))}`
+                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0))}`
                   )}
                 </Button>
                 <p className="text-xs text-center text-muted-foreground mt-3 flex items-center justify-center gap-1">
