@@ -7,6 +7,7 @@ const AddressSchema = z.object({
   fullName: z.string().min(1).max(100),
   phone: z.string().min(10).max(20),
   street: z.string().min(1).max(250),
+  apartment: z.string().max(100).optional(),
   city: z.string().min(1).max(100),
   province: z.string().min(1).max(100),
   postalCode: z.string().max(20).optional(),
@@ -87,22 +88,32 @@ export const customerRouter = createTRPCRouter({
 
   addAddress: protectedProcedure.input(AddressSchema).mutation(async ({ ctx, input }) => {
     const userId = ctx.session.user.id;
-    const customer = await ctx.db.customer.upsert({
-      where: { userId },
-      create: { userId },
-      update: {},
-    });
-    if (input.isDefault) {
-      await ctx.db.address.updateMany({
-        where: { customerId: customer.id },
-        data: { isDefault: false },
+    return ctx.db.$transaction(async (tx) => {
+      const customer = await tx.customer.upsert({
+        where: { userId },
+        create: { userId },
+        update: {},
       });
-    }
-    return ctx.db.address.create({ data: { customerId: customer.id, ...input } });
+      const count = await tx.address.count({ where: { customerId: customer.id } });
+      if (count >= 20) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Address limit reached (20)." });
+      }
+      const isDefault = input.isDefault || count === 0;
+      if (isDefault) {
+        await tx.address.updateMany({ where: { customerId: customer.id }, data: { isDefault: false } });
+      }
+      return tx.address.create({
+        data: { customerId: customer.id, ...input, apartment: input.apartment ?? null, isDefault },
+      });
+    });
   }),
 
   updateAddress: protectedProcedure
-    .input(AddressSchema.partial().extend({ id: z.string() }))
+    .input(
+      AddressSchema.omit({ country: true, isDefault: true })
+        .partial()
+        .extend({ id: z.string(), isDefault: z.boolean().optional() })
+    )
     .mutation(async ({ ctx, input }) => {
       const userId = ctx.session.user.id;
       const customer = await ctx.db.customer.findUniqueOrThrow({ where: { userId } });
@@ -116,13 +127,15 @@ export const customerRouter = createTRPCRouter({
       }
 
       const { id, isDefault, ...data } = input;
-      if (isDefault) {
-        await ctx.db.address.updateMany({
-          where: { customerId: customer.id },
-          data: { isDefault: false },
+      return ctx.db.$transaction(async (tx) => {
+        if (isDefault) {
+          await tx.address.updateMany({ where: { customerId: customer.id }, data: { isDefault: false } });
+        }
+        return tx.address.update({
+          where: { id },
+          data: { ...data, ...(isDefault !== undefined && { isDefault }) },
         });
-      }
-      return ctx.db.address.update({ where: { id }, data: { isDefault, ...data } });
+      });
     }),
 
   deleteAddress: protectedProcedure.input(z.string()).mutation(async ({ ctx, input }) => {
@@ -137,7 +150,17 @@ export const customerRouter = createTRPCRouter({
       });
     }
 
-    return ctx.db.address.delete({ where: { id: input } });
+    return ctx.db.$transaction(async (tx) => {
+      const deleted = await tx.address.delete({ where: { id: input } });
+      if (addr.isDefault) {
+        const next = await tx.address.findFirst({
+          where: { customerId: customer.id },
+          orderBy: { id: "asc" },
+        });
+        if (next) await tx.address.update({ where: { id: next.id }, data: { isDefault: true } });
+      }
+      return deleted;
+    });
   }),
 
   // ─── Size Preferences (FR-CRM-03) ──────────────────────────────────────────

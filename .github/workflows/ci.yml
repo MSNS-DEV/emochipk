@@ -26,6 +26,8 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: npx prisma validate && npx prisma generate
+      - name: Unit tests (coupons / password reset)
+        run: npm run test:unit
       - name: Check TypeScript & JSON configs
         run: |
           node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"

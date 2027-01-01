@@ -2,6 +2,14 @@ import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { TRPCError } from "@trpc/server";
 import { createTRPCRouter, publicProcedure, protectedProcedure, adminProcedure } from "@/server/trpc";
+import {
+  generatePasswordResetToken,
+  hashPasswordResetToken,
+  isPasswordResetTokenUsable,
+  passwordResetExpiry,
+  PASSWORD_RESET_MAX_PER_HOUR,
+} from "@/lib/password-reset";
+import { sendPasswordResetEmail } from "@/server/password-reset-email";
 
 export const userRouter = createTRPCRouter({
   /** Public registration — creates User + Customer profile (FR-CRM-01) */
@@ -54,7 +62,88 @@ export const userRouter = createTRPCRouter({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Current password is incorrect." });
       }
       const hashed = await bcrypt.hash(input.newPassword, 12);
-      await ctx.db.user.update({ where: { id: user.id }, data: { password: hashed } });
+      await ctx.db.$transaction([
+        ctx.db.user.update({
+          where: { id: user.id },
+          data: { password: hashed, passwordChangedAt: new Date() },
+        }),
+        ctx.db.passwordResetToken.updateMany({
+          where: { userId: user.id, usedAt: null },
+          data: { usedAt: new Date() },
+        }),
+      ]);
+      return { success: true };
+    }),
+
+  /**
+   * Request a password reset. Always answers generically (no account
+   * enumeration); a single-use, 1-hour token is emailed when the account
+   * exists and email delivery is configured. Raw token is never stored/logged.
+   */
+  requestPasswordReset: publicProcedure
+    .input(z.object({ email: z.string().email().max(255) }))
+    .mutation(async ({ ctx, input }) => {
+      const email = input.email.trim().toLowerCase();
+      const user = await ctx.db.user.findUnique({ where: { email } });
+      if (user && user.isActive) {
+        const since = new Date(Date.now() - 60 * 60 * 1000);
+        const recent = await ctx.db.passwordResetToken.count({
+          where: { userId: user.id, createdAt: { gte: since } },
+        });
+        if (recent < PASSWORD_RESET_MAX_PER_HOUR) {
+          const rawToken = generatePasswordResetToken();
+          await ctx.db.$transaction([
+            ctx.db.passwordResetToken.updateMany({
+              where: { userId: user.id, usedAt: null },
+              data: { usedAt: new Date() },
+            }),
+            ctx.db.passwordResetToken.create({
+              data: {
+                userId: user.id,
+                tokenHash: hashPasswordResetToken(rawToken),
+                expiresAt: passwordResetExpiry(),
+              },
+            }),
+          ]);
+          await sendPasswordResetEmail(user.email, rawToken);
+        }
+      }
+      return { success: true };
+    }),
+
+  /** Consume a reset token (single use) and set a new password. */
+  resetPassword: publicProcedure
+    .input(z.object({ token: z.string().min(20).max(200), newPassword: z.string().min(8).max(100) }))
+    .mutation(async ({ ctx, input }) => {
+      const record = await ctx.db.passwordResetToken.findUnique({
+        where: { tokenHash: hashPasswordResetToken(input.token) },
+        include: { user: { select: { id: true, isActive: true } } },
+      });
+      if (!record || !record.user.isActive || !isPasswordResetTokenUsable(record)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "This reset link is invalid or has expired. Please request a new one.",
+        });
+      }
+      const hashed = await bcrypt.hash(input.newPassword, 12);
+      await ctx.db.$transaction(async (tx) => {
+        // Claim the token first so concurrent submits cannot both succeed.
+        const claimed = await tx.passwordResetToken.updateMany({
+          where: { id: record.id, usedAt: null },
+          data: { usedAt: new Date() },
+        });
+        if (claimed.count !== 1) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "This reset link has already been used." });
+        }
+        await tx.user.update({
+          where: { id: record.userId },
+          data: { password: hashed, passwordChangedAt: new Date() },
+        });
+        await tx.passwordResetToken.updateMany({
+          where: { userId: record.userId, usedAt: null },
+          data: { usedAt: new Date() },
+        });
+      });
       return { success: true };
     }),
 

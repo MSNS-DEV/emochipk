@@ -240,9 +240,6 @@ export default function CartPage() {
                     {couponError && (
                       <p className="text-destructive text-xs mt-1">{couponError}</p>
                     )}
-                    <p className="text-xs text-muted-foreground">
-                      Try: WELCOME10, MOCHI20, or EID500
-                    </p>
                   </div>
                 )}
               </div>
