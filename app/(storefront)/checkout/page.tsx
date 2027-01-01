@@ -44,9 +44,12 @@ const pakistanProvinces = [
 
 type PaymentMethodId = 'COD' | 'JAZZCASH' | 'EASYPAISA' | 'RAAST' | 'CARD';
 
-// Only methods backed by a live collection flow are shown. JazzCash /
-// Easypaisa / Raast stay hidden until their NEXT_PUBLIC_PAYMENT_ENABLE_*
-// flag is "true" (server enforces the same gate). Env values are passed
+// Only methods backed by a live collection flow are selectable. JazzCash /
+// Easypaisa / Raast have no live gateway yet, so they are shown as
+// "Coming soon" and disabled (Phase 1) until their
+// NEXT_PUBLIC_PAYMENT_ENABLE_* flag is "true", which makes them selectable
+// with their real description (the server enforces the same gate, plus the
+// PAYMENTS_ENABLED_METHODS allowlist when set). Env values are passed
 // explicitly: dynamic process.env[name] lookups are not inlined client-side.
 const paymentMethodEnv = {
   NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH,
@@ -54,16 +57,25 @@ const paymentMethodEnv = {
   NEXT_PUBLIC_PAYMENT_ENABLE_RAAST: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_RAAST,
 };
 
-const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCard; description: string }[] = [
+const paymentMethods: {
+  id: PaymentMethodId;
+  name: string;
+  icon: typeof CreditCard;
+  description: string;
+  enabledDescription?: string;
+  disabled?: boolean;
+}[] = [
   { id: 'COD', name: 'Cash on Delivery', icon: Banknote, description: 'Pay when you receive your order' },
-  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Pay with JazzCash mobile wallet' },
-  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Pay with EasyPaisa mobile wallet' },
-  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Instant bank-to-bank transfer' },
   { id: 'CARD', name: 'Credit / Debit Card', icon: CreditCard, description: 'Visa, Mastercard via Safepay' },
+  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Coming soon', enabledDescription: 'Pay with JazzCash mobile wallet', disabled: true },
+  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Coming soon', enabledDescription: 'Pay with EasyPaisa mobile wallet', disabled: true },
+  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Coming soon', enabledDescription: 'Instant bank-to-bank transfer', disabled: true },
 ];
 
-const visiblePaymentMethods = paymentMethods.filter((m) =>
+const visiblePaymentMethods = paymentMethods.map((m) =>
   isPaymentMethodEnabled(m.id, paymentMethodEnv)
+    ? { ...m, disabled: false, description: m.enabledDescription ?? m.description }
+    : m
 );
 
 export default function CheckoutPage() {
@@ -73,6 +85,7 @@ export default function CheckoutPage() {
   const { trackInitiateCheckout } = useMetaPixel();
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>('COD');
+  const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(true);
 
   // Fire InitiateCheckout when checkout page loads
   useEffect(() => {
@@ -228,6 +241,7 @@ export default function CheckoutPage() {
         country: 'Pakistan',
       },
       notes: formData.notes || undefined,
+      whatsappOptIn,
       couponCode: cart.couponCode || undefined,
       // Server recomputes the coupon discount; bank BIN discount is handled in the payment flow.
       discountAmount: cart.discountAmount || 0,
@@ -409,12 +423,15 @@ export default function CheckoutPage() {
                   {visiblePaymentMethods.map((method) => (
                     <label
                       key={method.id}
-                      className={`flex items-start gap-4 p-4 rounded-lg border cursor-pointer transition-colors ${paymentMethod === method.id
-                          ? 'border-primary bg-primary/5'
-                          : 'border-border hover:border-primary/50'
+                      aria-disabled={method.disabled || undefined}
+                      className={`flex items-start gap-4 p-4 rounded-lg border transition-colors ${method.disabled
+                          ? 'border-border opacity-50 cursor-not-allowed'
+                          : paymentMethod === method.id
+                            ? 'border-primary bg-primary/5 cursor-pointer'
+                            : 'border-border hover:border-primary/50 cursor-pointer'
                         }`}
                     >
-                      <RadioGroupItem value={method.id} className="mt-1" />
+                      <RadioGroupItem value={method.id} disabled={method.disabled} className="mt-1" />
                       <method.icon className="h-5 w-5 text-muted-foreground shrink-0 mt-0.5" />
                       <div className="flex-1">
                         <div className="font-medium">{method.name}</div>
@@ -488,6 +505,16 @@ export default function CheckoutPage() {
                     A verification call will be made before dispatch to confirm your order. PKR {COD_FEE_PKR} COD fee applies.
                   </p>
                 )}
+
+                <label className="mt-4 flex items-start gap-3 text-sm text-muted-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={whatsappOptIn}
+                    onChange={(e) => setWhatsappOptIn(e.target.checked)}
+                    className="mt-0.5 h-4 w-4"
+                  />
+                  <span>Send my order confirmation and delivery updates on WhatsApp.</span>
+                </label>
               </div>
 
               {/* Order Notes */}

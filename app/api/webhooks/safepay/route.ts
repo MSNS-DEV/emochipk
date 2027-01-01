@@ -4,6 +4,8 @@ import { SafepayService } from '@/lib/payment/safepay';
 import { decideWebhookTransition } from '@/lib/payment/webhook-policy';
 import { sendMetaEvents, buildUserData, nowSeconds } from '@/lib/meta-capi';
 import { z } from 'zod';
+import { gatewayAmountMatches } from '@/lib/payment/methods';
+import { enqueueCustomerNotification } from '@/lib/whatsapp/notify';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,14 +16,15 @@ const SafepayWebhookSchema = z.object({
     state: z.string(), // 'PAID' | 'FAILED'
     order_id: z.string().optional(),
     // Amount/currency are verified against the order total when the
-    // gateway sends them (see lib/payment/webhook-policy.ts).
-    amount: z.number().optional(),
+    // gateway sends them (see lib/payment/webhook-policy.ts). Safepay
+    // may send the amount as a string; it is coerced before checking.
+    amount: z.union([z.number(), z.string()]).optional(),
     currency: z.string().optional(),
     metadata: z.record(z.any()).optional(),
     payment_details: z.object({
       last4: z.string().optional(),
       scheme: z.string().optional(),
-      amount: z.number().optional(),
+      amount: z.union([z.number(), z.string()]).optional(),
       currency: z.string().optional(),
     }).optional(),
   }),
@@ -85,20 +88,24 @@ export async function POST(req: NextRequest) {
 
       if (!order) {
         console.warn(`[Safepay Webhook] No matching order found for ${orderNumber || tracker}`);
-        return { matched: false, alreadyProcessed: false, held: false, reason: 'no_matching_order', order: null };
+        return { matched: false, alreadyProcessed: false, held: false, reason: 'no_matching_order', amountMismatch: false, order: null };
       }
 
       // Idempotency / ordering / amount policy BEFORE any mutation:
       // duplicates and out-of-order events are no-ops, amount or
       // currency mismatches are held for review (never marked paid).
+      const rawEventAmount = event.amount ?? event.payment_details?.amount;
+      const eventAmount =
+        rawEventAmount === undefined ? undefined : Number(rawEventAmount);
+      const eventCurrency = event.currency ?? event.payment_details?.currency;
       const decision = decideWebhookTransition({
         state,
         orderStatus: order.status,
         paymentStatus: order.paymentStatus,
         orderPaymentMethod: order.paymentMethod,
         orderTotalPkr: Number(order.totalAmount),
-        eventAmount: event.amount ?? event.payment_details?.amount,
-        eventCurrency: event.currency ?? event.payment_details?.currency,
+        eventAmount,
+        eventCurrency,
       });
       if (decision.action !== 'apply_paid' && decision.action !== 'apply_failed') {
         if (decision.action === 'hold') {
@@ -115,6 +122,9 @@ export async function POST(req: NextRequest) {
           alreadyProcessed: true,
           held: decision.action === 'hold',
           reason: decision.reason,
+          amountMismatch:
+            decision.reason === 'amount_mismatch' ||
+            decision.reason === 'currency_mismatch',
           order,
         };
       }
@@ -122,6 +132,43 @@ export async function POST(req: NextRequest) {
         console.warn(
           `[Safepay Webhook] Applying ${state} for order=${order.orderNumber} without amount verification (gateway sent no amount)`
         );
+      }
+
+      // Phase 1 amount/currency verification, before any mutation: a
+      // signed webhook for the wrong amount must never mark this order
+      // paid. This is a second check alongside the transition policy
+      // above (paisa/PKR normalization, 1 PKR tolerance).
+      if (
+        state === 'PAID' &&
+        ((eventCurrency && eventCurrency.toUpperCase() !== 'PKR') ||
+          !gatewayAmountMatches(rawEventAmount, Number(order.totalAmount)))
+      ) {
+        console.error(
+          `[Safepay Webhook] Amount/currency mismatch for ${order.orderNumber}`
+        );
+        return {
+          matched: true,
+          alreadyProcessed: true,
+          held: true,
+          reason: 'amount_mismatch',
+          amountMismatch: true,
+          order,
+        };
+      }
+
+      // Phase 1 idempotency: an order already PROCESSING must not be
+      // re-applied — in particular a FAILED event must not cancel it or
+      // restore inventory. (Duplicate PAID / duplicate FAILED on a
+      // cancelled order are already no-ops via the policy above.)
+      if (order.status === 'PROCESSING') {
+        return {
+          matched: true,
+          alreadyProcessed: true,
+          held: false,
+          reason: 'already_processing',
+          amountMismatch: false,
+          order,
+        };
       }
 
       // Update payment transaction if tracker exists
@@ -150,7 +197,7 @@ export async function POST(req: NextRequest) {
             user: true,
           },
         });
-        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, order: updated };
+        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, amountMismatch: false, order: updated };
       } else if (state === 'FAILED') {
         const updated = await tx.order.update({
           where: { id: order.id },
@@ -185,10 +232,10 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, order: updated };
+        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, amountMismatch: false, order: updated };
       }
 
-      return { matched: true, alreadyProcessed: true, held: false, reason: decision.reason, order };
+      return { matched: true, alreadyProcessed: true, held: false, reason: decision.reason, amountMismatch: false, order };
     });
 
     // 3. Fire Meta CAPI Purchase event for freshly captured payments
@@ -226,11 +273,32 @@ export async function POST(req: NextRequest) {
       ]);
     }
 
+    // Phase 1 WhatsApp payment confirmation (enqueue only, non-blocking).
+    if (!result.alreadyProcessed && result.order && state === 'PAID') {
+      try {
+        await enqueueCustomerNotification(db, 'payment_confirmed', {
+          orderId: result.order.id,
+          customerPhone: result.order.shippingAddress?.phone,
+          whatsappOptIn: result.order.whatsappOptIn,
+          ctx: {
+            orderNumber: result.order.orderNumber,
+            customerName: result.order.shippingAddress?.fullName,
+            totalAmountPKR: Number(result.order.totalAmount),
+            paymentMethod: result.order.paymentMethod,
+            city: result.order.shippingAddress?.city,
+          },
+        });
+      } catch (err) {
+        console.error('[WhatsApp] Failed to enqueue payment confirmation:', err);
+      }
+    }
+
     return NextResponse.json({
       received: true,
       processed: !result.alreadyProcessed,
       held: result.held,
       reason: result.reason,
+      ...(result.amountMismatch ? { amountMismatch: true } : {}),
     });
   } catch (error) {
     console.error('[Safepay Webhook Error]:', error);
