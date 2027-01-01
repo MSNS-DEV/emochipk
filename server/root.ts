@@ -12,6 +12,7 @@ import { userRouter } from "./routers/user";
 import { courierRouter } from "./routers/courier";
 import { googleMerchantRouter } from "./routers/google-merchant";
 import { paymentRouter } from "./routers/payment";
+import { notificationRouter } from "./routers/notification";
 import { couponRouter } from "./routers/coupon";
 import { opsRouter } from "./routers/ops";
 
@@ -33,6 +34,7 @@ export const appRouter = createTRPCRouter({
   courier: courierRouter,
   googleMerchant: googleMerchantRouter,
   payment: paymentRouter,
+  notification: notificationRouter,
   coupon: couponRouter,
   ops: opsRouter,
 });

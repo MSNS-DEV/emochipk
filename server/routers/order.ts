@@ -9,6 +9,13 @@ import {
 } from "@/server/trpc";
 import type { Prisma } from "@prisma/client";
 import { sendMetaEvents, buildUserData, nowSeconds } from "@/lib/meta-capi";
+import { isPaymentMethodEnabled } from "@/lib/payment/methods";
+import { isSafepayConfigured } from "@/lib/payment/safepay";
+import {
+  enqueueCustomerNotification,
+  enqueueStaffNewOrderAlert,
+} from "@/lib/whatsapp/notify";
+import { eventForOrderStatus } from "@/lib/whatsapp/templates";
 import { validateCouponForSubtotal } from "@/server/coupons";
 import { actorFromSession, diffFields, writeAudit } from "@/lib/audit";
 
@@ -35,6 +42,7 @@ const OrderCreateSchema = z.object({
   ]),
   shippingAddress: ShippingAddressSchema,
   notes: z.string().max(500).optional(),
+  whatsappOptIn: z.boolean().default(true),
   couponCode: z.string().trim().max(30).optional(),
   discountAmount: z.number().nonnegative().default(0),
   shippingCost: z.number().nonnegative().optional(),
@@ -62,6 +70,27 @@ export const orderRouter = createTRPCRouter({
   /** Place a new order — atomic transaction (FR-ORD-06, NFR-REL-03) */
   create: publicProcedure.input(OrderCreateSchema).mutation(async ({ ctx, input }) => {
     const userId = ctx.session?.user?.id ?? null;
+
+    // Phase 1 payment gating: only methods with a live gateway may create
+    // an order. Wallet/Raast labels have no gateway yet and must not create
+    // UNPAID orders nobody collects (enable via PAYMENTS_ENABLED_METHODS
+    // only after the gateway is proven live).
+    if (!isPaymentMethodEnabled(input.paymentMethod)) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: `${input.paymentMethod} payments are not available yet. Please choose Cash on Delivery or Card.`,
+      });
+    }
+    if (
+      input.paymentMethod === "CARD" &&
+      process.env.NODE_ENV === "production" &&
+      !isSafepayConfigured()
+    ) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: "Card payments are temporarily unavailable. Please choose Cash on Delivery.",
+      });
+    }
 
     // Aggregate items in case client submits duplicate variant IDs
     const itemMap = new Map<string, number>();
@@ -213,6 +242,7 @@ export const orderRouter = createTRPCRouter({
             couponCode,
             couponId,
             notes: input.notes,
+            whatsappOptIn: input.whatsappOptIn,
             items: { create: orderItems },
             shippingAddress: { create: input.shippingAddress },
           },
@@ -342,6 +372,34 @@ export const orderRouter = createTRPCRouter({
         },
       },
     ]);
+
+    // Phase 1 WhatsApp: enqueue only (outbox + cron sends). Never blocks
+    // or fails checkout; no-ops while WhatsApp is disabled/unconfigured.
+    try {
+      const notifyCtx = {
+        orderNumber: order.orderNumber,
+        customerName: addr?.fullName,
+        totalAmountPKR: Number(order.totalAmount),
+        paymentMethod: order.paymentMethod,
+        city: addr?.city,
+      };
+      await enqueueCustomerNotification(
+        ctx.db,
+        input.paymentMethod === "COD" ? "cod_verification" : "order_confirmed",
+        {
+          orderId: order.id,
+          customerPhone: addr?.phone,
+          whatsappOptIn: input.whatsappOptIn,
+          ctx: notifyCtx,
+        }
+      );
+      await enqueueStaffNewOrderAlert(ctx.db, {
+        orderId: order.id,
+        ctx: notifyCtx,
+      });
+    } catch (err) {
+      console.error("[WhatsApp] Failed to enqueue order notifications:", err);
+    }
 
     return order;
   }),
@@ -521,14 +579,15 @@ export const orderRouter = createTRPCRouter({
       }
 
       const { orderId, status, ...data } = input;
-      return ctx.db.$transaction(async (tx) => {
-        const updated = await tx.order.update({
+      const updated = await ctx.db.$transaction(async (tx) => {
+        const updatedOrder = await tx.order.update({
           where: { id: orderId },
           data: { status, ...data },
+          include: { shippingAddress: true },
         });
         const diff = diffFields(
           order as unknown as Record<string, unknown>,
-          updated as unknown as Record<string, unknown>,
+          updatedOrder as unknown as Record<string, unknown>,
           ["status", "awbNumber", "courierService", "trackingNumber"]
         );
         await writeAudit(tx as never, {
@@ -540,8 +599,33 @@ export const orderRouter = createTRPCRouter({
           before: { orderNumber: order.orderNumber, ...diff.before },
           after: diff.after,
         });
-        return updated;
+        return updatedOrder;
       });
+
+      // Phase 1 WhatsApp tracking notification (enqueue only, non-blocking).
+      const event = eventForOrderStatus(status);
+      if (event && status !== order.status) {
+        try {
+          await enqueueCustomerNotification(ctx.db, event, {
+            orderId: updated.id,
+            customerPhone: updated.shippingAddress?.phone,
+            whatsappOptIn: updated.whatsappOptIn,
+            ctx: {
+              orderNumber: updated.orderNumber,
+              customerName: updated.shippingAddress?.fullName,
+              totalAmountPKR: Number(updated.totalAmount),
+              courierService: updated.courierService,
+              awbNumber: updated.awbNumber,
+              trackingNumber: updated.trackingNumber,
+              paymentMethod: updated.paymentMethod,
+              city: updated.shippingAddress?.city,
+            },
+          });
+        } catch (err) {
+          console.error("[WhatsApp] Failed to enqueue status notification:", err);
+        }
+      }
+      return updated;
     }),
 
   /** Cancel order — release reserved inventory safely */

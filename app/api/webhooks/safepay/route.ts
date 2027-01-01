@@ -3,6 +3,8 @@ import { db } from '@/server/db';
 import { SafepayService } from '@/lib/payment/safepay';
 import { sendMetaEvents, buildUserData, nowSeconds } from '@/lib/meta-capi';
 import { z } from 'zod';
+import { gatewayAmountMatches } from '@/lib/payment/methods';
+import { enqueueCustomerNotification } from '@/lib/whatsapp/notify';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,6 +13,8 @@ const SafepayWebhookSchema = z.object({
     token: z.string().optional(),
     tracker: z.string().optional(),
     state: z.string(), // 'PAID' | 'FAILED'
+    amount: z.union([z.number(), z.string()]).optional(),
+    currency: z.string().optional(),
     order_id: z.string().optional(),
     metadata: z.record(z.any()).optional(),
     payment_details: z.object({
@@ -94,8 +98,27 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // Idempotency: if already paid/processing, don't duplicate
-      if (order.paymentStatus === 'PAID_DIGITAL' || order.status === 'PROCESSING') {
+      // Amount/currency verification: a signed webhook for the wrong
+      // amount must never mark this order paid.
+      if (
+        state === 'PAID' &&
+        ((event.currency && event.currency.toUpperCase() !== 'PKR') ||
+          !gatewayAmountMatches(event.amount, Number(order.totalAmount)))
+      ) {
+        console.error(
+          `[Safepay Webhook] Amount/currency mismatch for ${order.orderNumber}`
+        );
+        return { matched: true, alreadyProcessed: true, order, amountMismatch: true };
+      }
+
+      // Idempotency: if already paid/processing, don't duplicate. A
+      // duplicate FAILED for an already-cancelled order must not restore
+      // inventory a second time.
+      if (
+        order.paymentStatus === 'PAID_DIGITAL' ||
+        order.status === 'PROCESSING' ||
+        (state === 'FAILED' && order.status === 'CANCELLED')
+      ) {
         return { matched: true, alreadyProcessed: true, order };
       }
 
@@ -188,7 +211,33 @@ export async function POST(req: NextRequest) {
       ]);
     }
 
-    return NextResponse.json({ received: true, processed: !result.alreadyProcessed });
+    // Phase 1 WhatsApp payment confirmation (enqueue only, non-blocking).
+    if (!result.alreadyProcessed && result.order && state === 'PAID') {
+      try {
+        await enqueueCustomerNotification(db, 'payment_confirmed', {
+          orderId: result.order.id,
+          customerPhone: result.order.shippingAddress?.phone,
+          whatsappOptIn: result.order.whatsappOptIn,
+          ctx: {
+            orderNumber: result.order.orderNumber,
+            customerName: result.order.shippingAddress?.fullName,
+            totalAmountPKR: Number(result.order.totalAmount),
+            paymentMethod: result.order.paymentMethod,
+            city: result.order.shippingAddress?.city,
+          },
+        });
+      } catch (err) {
+        console.error('[WhatsApp] Failed to enqueue payment confirmation:', err);
+      }
+    }
+
+    return NextResponse.json({
+      received: true,
+      processed: !result.alreadyProcessed,
+      ...('amountMismatch' in result && result.amountMismatch
+        ? { amountMismatch: true }
+        : {}),
+    });
   } catch (error) {
     console.error('[Safepay Webhook Error]:', error);
     return NextResponse.json(

@@ -8850,26 +8850,59 @@ async function main() {
   console.log(`  ✅ ${daska.name}`);
 
   console.log("\nCreating users...");
-  const adminHash = await bcrypt.hash("Admin@12345", 12);
-  const admin = await db.user.upsert({
+  // Phase 1 security: no hardcoded credentials. Existing users keep their
+  // password (re-seeding never resets it); creating a user requires the
+  // password from the environment (min 12 chars), never logged.
+  const existingAdmin = await db.user.findUnique({
     where: { email: "admin@executivemochi.pk" },
-    create: { email: "admin@executivemochi.pk", password: adminHash, name: "Admin", role: "ADMIN", isActive: true },
-    update: { password: adminHash },
   });
-  console.log(`  ✅ Admin: ${admin.email} / Admin@12345`);
+  let admin = existingAdmin;
+  if (!admin) {
+    const seedAdminPassword = process.env.SEED_ADMIN_PASSWORD;
+    if (!seedAdminPassword || seedAdminPassword.length < 12) {
+      throw new Error(
+        "SEED_ADMIN_PASSWORD (min 12 chars) is required to seed the admin user."
+      );
+    }
+    admin = await db.user.create({
+      data: {
+        email: "admin@executivemochi.pk",
+        password: await bcrypt.hash(seedAdminPassword, 12),
+        name: "Admin",
+        role: "ADMIN",
+        isActive: true,
+      },
+    });
+  }
+  console.log(`  ✅ Admin: ${admin.email} (password unchanged / from env)`);
 
-  const bmHash = await bcrypt.hash("Manager@12345", 12);
-  const bmUser = await db.user.upsert({
+  const existingBm = await db.user.findUnique({
     where: { email: "manager.pasrur@executivemochi.pk" },
-    create: { email: "manager.pasrur@executivemochi.pk", password: bmHash, name: "Pasrur Manager", role: "BRANCH_MANAGER", isActive: true },
-    update: {},
   });
+  let bmUser = existingBm;
+  if (!bmUser) {
+    const seedBmPassword = process.env.SEED_BRANCH_MANAGER_PASSWORD;
+    if (!seedBmPassword || seedBmPassword.length < 12) {
+      throw new Error(
+        "SEED_BRANCH_MANAGER_PASSWORD (min 12 chars) is required to seed the branch manager user."
+      );
+    }
+    bmUser = await db.user.create({
+      data: {
+        email: "manager.pasrur@executivemochi.pk",
+        password: await bcrypt.hash(seedBmPassword, 12),
+        name: "Pasrur Manager",
+        role: "BRANCH_MANAGER",
+        isActive: true,
+      },
+    });
+  }
   await db.branchManager.upsert({
     where: { userId: bmUser.id },
     create: { userId: bmUser.id, branchId: pasrur.id },
     update: {},
   });
-  console.log(`  ✅ Branch Manager: ${bmUser.email} / Manager@12345`);
+  console.log(`  ✅ Branch Manager: ${bmUser.email} (password unchanged / from env)`);
 
   console.log(`\nCreating ${productDefs.length} products...`);
   let created = 0;

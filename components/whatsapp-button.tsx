@@ -3,7 +3,7 @@
 import React from 'react';
 
 export function WhatsAppButton() {
-  const phoneNumber = '923101601499';
+  const phoneNumber = process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || '923101601499';
   const message = encodeURIComponent('Hi Executive Mochi! I have an inquiry about your products.');
   const whatsappUrl = `https://wa.me/${phoneNumber}?text=${message}`;
 
@@ -12,7 +12,7 @@ export function WhatsAppButton() {
       href={whatsappUrl}
       target="_blank"
       rel="noopener noreferrer"
-      aria-label="Chat on WhatsApp with Executive Mochi (+92 310 1601499)"
+      aria-label="Chat on WhatsApp with Executive Mochi"
       className="fixed bottom-6 right-6 z-50 flex items-center justify-center w-14 h-14 bg-[#25D366] hover:bg-[#20ba5a] text-white rounded-full shadow-2xl transition-all duration-300 hover:scale-110 active:scale-95 group focus:outline-none focus:ring-4 focus:ring-[#25D366]/40"
     >
       {/* Subtle pulse ring behind button */}

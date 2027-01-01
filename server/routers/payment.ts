@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { TRPCError } from '@trpc/server';
 import { createTRPCRouter, publicProcedure } from '@/server/trpc';
 import { evaluateBinDiscount, getActiveBankCampaigns } from '@/lib/payment/bin-lookup';
-import { SafepayService } from '@/lib/payment/safepay';
+import { SafepayService, isSafepayConfigured } from '@/lib/payment/safepay';
 
 export const paymentRouter = createTRPCRouter({
   /**
@@ -46,6 +46,30 @@ export const paymentRouter = createTRPCRouter({
         throw new TRPCError({
           code: 'NOT_FOUND',
           message: 'Order not found',
+        });
+      }
+
+      if (order.paymentMethod !== 'CARD') {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Card payment can only be initiated for card orders.',
+        });
+      }
+
+      if (order.status === 'CANCELLED') {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'This order has been cancelled.',
+        });
+      }
+
+      if (
+        process.env.NODE_ENV === 'production' &&
+        !isSafepayConfigured()
+      ) {
+        throw new TRPCError({
+          code: 'PRECONDITION_FAILED',
+          message: 'Card payments are temporarily unavailable.',
         });
       }
 
@@ -96,6 +120,15 @@ export const paymentRouter = createTRPCRouter({
         returnUrl,
         cancelUrl,
       });
+
+      // Idempotency: reuse a fresh INITIATED transaction for this tracker
+      // (double-click / retry must not create duplicate payment rows).
+      const existing = await ctx.db.paymentTransaction.findUnique({
+        where: { transactionReference: session.tracker },
+      });
+      if (existing) {
+        return { redirectUrl: session.redirectUrl, tracker: session.tracker };
+      }
 
       // Record transaction in database
       await ctx.db.paymentTransaction.create({
