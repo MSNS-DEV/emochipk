@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/server/db';
 import { SafepayService } from '@/lib/payment/safepay';
+import { decideWebhookTransition } from '@/lib/payment/webhook-policy';
 import { sendMetaEvents, buildUserData, nowSeconds } from '@/lib/meta-capi';
 import { z } from 'zod';
 
@@ -12,10 +13,16 @@ const SafepayWebhookSchema = z.object({
     tracker: z.string().optional(),
     state: z.string(), // 'PAID' | 'FAILED'
     order_id: z.string().optional(),
+    // Amount/currency are verified against the order total when the
+    // gateway sends them (see lib/payment/webhook-policy.ts).
+    amount: z.number().optional(),
+    currency: z.string().optional(),
     metadata: z.record(z.any()).optional(),
     payment_details: z.object({
       last4: z.string().optional(),
       scheme: z.string().optional(),
+      amount: z.number().optional(),
+      currency: z.string().optional(),
     }).optional(),
   }),
 });
@@ -78,7 +85,43 @@ export async function POST(req: NextRequest) {
 
       if (!order) {
         console.warn(`[Safepay Webhook] No matching order found for ${orderNumber || tracker}`);
-        return { matched: false, alreadyProcessed: false, order: null };
+        return { matched: false, alreadyProcessed: false, held: false, reason: 'no_matching_order', order: null };
+      }
+
+      // Idempotency / ordering / amount policy BEFORE any mutation:
+      // duplicates and out-of-order events are no-ops, amount or
+      // currency mismatches are held for review (never marked paid).
+      const decision = decideWebhookTransition({
+        state,
+        orderStatus: order.status,
+        paymentStatus: order.paymentStatus,
+        orderPaymentMethod: order.paymentMethod,
+        orderTotalPkr: Number(order.totalAmount),
+        eventAmount: event.amount ?? event.payment_details?.amount,
+        eventCurrency: event.currency ?? event.payment_details?.currency,
+      });
+      if (decision.action !== 'apply_paid' && decision.action !== 'apply_failed') {
+        if (decision.action === 'hold') {
+          console.error(
+            `[Safepay Webhook] HELD for review: order=${order.orderNumber} state=${state} reason=${decision.reason}`
+          );
+        } else {
+          console.warn(
+            `[Safepay Webhook] No-op: order=${order.orderNumber} state=${state} reason=${decision.reason}`
+          );
+        }
+        return {
+          matched: true,
+          alreadyProcessed: true,
+          held: decision.action === 'hold',
+          reason: decision.reason,
+          order,
+        };
+      }
+      if (!decision.amountVerified) {
+        console.warn(
+          `[Safepay Webhook] Applying ${state} for order=${order.orderNumber} without amount verification (gateway sent no amount)`
+        );
       }
 
       // Update payment transaction if tracker exists
@@ -94,11 +137,6 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      // Idempotency: if already paid/processing, don't duplicate
-      if (order.paymentStatus === 'PAID_DIGITAL' || order.status === 'PROCESSING') {
-        return { matched: true, alreadyProcessed: true, order };
-      }
-
       if (state === 'PAID') {
         const updated = await tx.order.update({
           where: { id: order.id },
@@ -112,7 +150,7 @@ export async function POST(req: NextRequest) {
             user: true,
           },
         });
-        return { matched: true, alreadyProcessed: false, order: updated };
+        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, order: updated };
       } else if (state === 'FAILED') {
         const updated = await tx.order.update({
           where: { id: order.id },
@@ -147,10 +185,10 @@ export async function POST(req: NextRequest) {
           });
         }
 
-        return { matched: true, alreadyProcessed: false, order: updated };
+        return { matched: true, alreadyProcessed: false, held: false, reason: decision.reason, order: updated };
       }
 
-      return { matched: true, alreadyProcessed: true, order };
+      return { matched: true, alreadyProcessed: true, held: false, reason: decision.reason, order };
     });
 
     // 3. Fire Meta CAPI Purchase event for freshly captured payments
@@ -188,7 +226,12 @@ export async function POST(req: NextRequest) {
       ]);
     }
 
-    return NextResponse.json({ received: true, processed: !result.alreadyProcessed });
+    return NextResponse.json({
+      received: true,
+      processed: !result.alreadyProcessed,
+      held: result.held,
+      reason: result.reason,
+    });
   } catch (error) {
     console.error('[Safepay Webhook Error]:', error);
     return NextResponse.json(

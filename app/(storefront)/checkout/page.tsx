@@ -23,6 +23,7 @@ import { useAuth } from '@/lib/auth-context';
 import { formatPrice } from '@/lib/data';
 import { api } from '@/lib/trpc';
 import { useMetaPixel } from '@/hooks/use-meta-pixel';
+import { COD_FEE_PKR, isPaymentMethodEnabled } from '@/lib/payment/methods';
 
 /** Read a cookie value by name (client-side only) */
 function getCookie(name: string): string {
@@ -43,6 +44,16 @@ const pakistanProvinces = [
 
 type PaymentMethodId = 'COD' | 'JAZZCASH' | 'EASYPAISA' | 'RAAST' | 'CARD';
 
+// Only methods backed by a live collection flow are shown. JazzCash /
+// Easypaisa / Raast stay hidden until their NEXT_PUBLIC_PAYMENT_ENABLE_*
+// flag is "true" (server enforces the same gate). Env values are passed
+// explicitly: dynamic process.env[name] lookups are not inlined client-side.
+const paymentMethodEnv = {
+  NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_JAZZCASH,
+  NEXT_PUBLIC_PAYMENT_ENABLE_EASYPAISA: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_EASYPAISA,
+  NEXT_PUBLIC_PAYMENT_ENABLE_RAAST: process.env.NEXT_PUBLIC_PAYMENT_ENABLE_RAAST,
+};
+
 const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCard; description: string }[] = [
   { id: 'COD', name: 'Cash on Delivery', icon: Banknote, description: 'Pay when you receive your order' },
   { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Pay with JazzCash mobile wallet' },
@@ -50,6 +61,10 @@ const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCa
   { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Instant bank-to-bank transfer' },
   { id: 'CARD', name: 'Credit / Debit Card', icon: CreditCard, description: 'Visa, Mastercard via Safepay' },
 ];
+
+const visiblePaymentMethods = paymentMethods.filter((m) =>
+  isPaymentMethodEnabled(m.id, paymentMethodEnv)
+);
 
 export default function CheckoutPage() {
   const router = useRouter();
@@ -391,7 +406,7 @@ export default function CheckoutPage() {
                   onValueChange={(value) => setPaymentMethod(value as PaymentMethodId)}
                   className="grid gap-3"
                 >
-                  {paymentMethods.map((method) => (
+                  {visiblePaymentMethods.map((method) => (
                     <label
                       key={method.id}
                       className={`flex items-start gap-4 p-4 rounded-lg border cursor-pointer transition-colors ${paymentMethod === method.id
@@ -470,7 +485,7 @@ export default function CheckoutPage() {
 
                 {paymentMethod === 'COD' && (
                   <p className="mt-4 p-3 rounded-lg bg-amber-50 text-amber-800 text-sm dark:bg-amber-900/20 dark:text-amber-200">
-                    A verification call will be made before dispatch to confirm your order. PKR 50 COD fee applies.
+                    A verification call will be made before dispatch to confirm your order. PKR {COD_FEE_PKR} COD fee applies.
                   </p>
                 )}
               </div>
@@ -500,7 +515,7 @@ export default function CheckoutPage() {
                   ) : paymentMethod === 'CARD' ? (
                     `Proceed to Card Payment — ${formatPrice(Math.max(0, cart.total - appliedBankDiscount))}`
                   ) : (
-                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? 50 : 0))}`
+                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0))}`
                   )}
                 </Button>
                 <p className="text-xs text-center text-muted-foreground mt-3 flex items-center justify-center gap-1">
@@ -593,7 +608,7 @@ export default function CheckoutPage() {
                 {paymentMethod === 'COD' && (
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">COD Fee</span>
-                    <span>{formatPrice(50)}</span>
+                    <span>{formatPrice(COD_FEE_PKR)}</span>
                   </div>
                 )}
               </div>
@@ -602,7 +617,7 @@ export default function CheckoutPage() {
 
               <div className="flex justify-between text-lg font-semibold mb-6">
                 <span>Total</span>
-                <span>{formatPrice(Math.max(0, cart.total + (paymentMethod === 'COD' ? 50 : 0) - appliedBankDiscount))}</span>
+                <span>{formatPrice(Math.max(0, cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0) - appliedBankDiscount))}</span>
               </div>
 
               {/* Submit Button (Desktop) */}
@@ -619,7 +634,7 @@ export default function CheckoutPage() {
                   ) : paymentMethod === 'CARD' ? (
                     `Proceed to Card Payment — ${formatPrice(Math.max(0, cart.total - appliedBankDiscount))}`
                   ) : (
-                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? 50 : 0))}`
+                    `Place Order — ${formatPrice(cart.total + (paymentMethod === 'COD' ? COD_FEE_PKR : 0))}`
                   )}
                 </Button>
                 <p className="text-xs text-center text-muted-foreground mt-3 flex items-center justify-center gap-1">
