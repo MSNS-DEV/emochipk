@@ -445,6 +445,7 @@ model Order {
   paymentMethod  PaymentMethod
   paymentStatus  PaymentStatus @default(UNPAID)
   courierService CourierService?
+  whatsappOptIn  Boolean       @default(true) // transactional WhatsApp notifications
   awbNumber      String?
   trackingNumber String?
   notes          String?
@@ -461,6 +462,7 @@ model Order {
   reviews         Review[]
   trackingEvents      TrackingEvent[]
   paymentTransactions PaymentTransaction[]
+  notificationLogs    NotificationLog[]
 
   @@map("orders")
 }
@@ -710,3 +712,55 @@ model BankDiscountCampaign {
   @@map("bank_discount_campaigns")
 }
 
+
+// ─────────────────────────────────────────────
+// WHATSAPP NOTIFICATIONS (Phase 1)
+// Outbox + log: order flows only enqueue rows; the cron processor sends.
+// ─────────────────────────────────────────────
+
+enum NotificationStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  SKIPPED
+}
+
+model NotificationSettings {
+  id           String   @id @default("singleton")
+  enabled      Boolean  @default(false) // master switch; also requires WhatsApp env config
+  eventToggles Json     @default("{}") // { [event]: boolean }, missing = enabled
+  staffNumbers Json     @default("[]") // [{ name, phone, role, active }]
+  publicNumber String? // public wa.me number shown on the storefront
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("notification_settings")
+}
+
+model NotificationLog {
+  id             String             @id @default(cuid())
+  orderId        String?
+  event          String // NotificationEvent, e.g. order_confirmed
+  channel        String             @default("WHATSAPP")
+  recipient      String // normalized 92XXXXXXXXXX
+  templateName   String
+  languageCode   String             @default("en")
+  bodyParams     Json               @default("[]")
+  status         NotificationStatus @default(QUEUED)
+  waMessageId    String?
+  error          String?
+  attempts       Int                @default(0)
+  nextAttemptAt  DateTime?
+  idempotencyKey String             @unique // order+event+recipient
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([status, nextAttemptAt])
+  @@index([orderId])
+  @@index([waMessageId])
+  @@map("notification_logs")
+}

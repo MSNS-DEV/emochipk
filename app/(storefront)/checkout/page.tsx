@@ -43,12 +43,15 @@ const pakistanProvinces = [
 
 type PaymentMethodId = 'COD' | 'JAZZCASH' | 'EASYPAISA' | 'RAAST' | 'CARD';
 
-const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCard; description: string }[] = [
+// Phase 1: JazzCash/Easypaisa/Raast have no live gateway yet — shown as
+// "Coming soon" and disabled (the server also rejects them) so customers
+// cannot place an unpaid wallet order nobody collects.
+const paymentMethods: { id: PaymentMethodId; name: string; icon: typeof CreditCard; description: string; disabled?: boolean }[] = [
   { id: 'COD', name: 'Cash on Delivery', icon: Banknote, description: 'Pay when you receive your order' },
-  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Pay with JazzCash mobile wallet' },
-  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Pay with EasyPaisa mobile wallet' },
-  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Instant bank-to-bank transfer' },
   { id: 'CARD', name: 'Credit / Debit Card', icon: CreditCard, description: 'Visa, Mastercard via Safepay' },
+  { id: 'JAZZCASH', name: 'JazzCash', icon: Smartphone, description: 'Coming soon', disabled: true },
+  { id: 'EASYPAISA', name: 'EasyPaisa', icon: Smartphone, description: 'Coming soon', disabled: true },
+  { id: 'RAAST', name: 'Raast / Bank Transfer', icon: Building2, description: 'Coming soon', disabled: true },
 ];
 
 export default function CheckoutPage() {
@@ -58,6 +61,7 @@ export default function CheckoutPage() {
   const { trackInitiateCheckout } = useMetaPixel();
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethodId>('COD');
+  const [whatsappOptIn, setWhatsappOptIn] = useState<boolean>(true);
 
   // Fire InitiateCheckout when checkout page loads
   useEffect(() => {
@@ -192,6 +196,7 @@ export default function CheckoutPage() {
         country: 'Pakistan',
       },
       notes: formData.notes || undefined,
+      whatsappOptIn,
       couponCode: cart.couponCode || undefined,
       discountAmount: (cart.discountAmount || 0) + appliedBankDiscount,
       shippingCost: cart.shippingAmount,
@@ -372,12 +377,15 @@ export default function CheckoutPage() {
                   {paymentMethods.map((method) => (
                     <label
                       key={method.id}
-                      className={`flex items-start gap-4 p-4 rounded-lg border cursor-pointer transition-colors ${paymentMethod === method.id
-                          ? 'border-primary bg-primary/5'
-                          : 'border-border hover:border-primary/50'
+                      aria-disabled={method.disabled || undefined}
+                      className={`flex items-start gap-4 p-4 rounded-lg border transition-colors ${method.disabled
+                          ? 'border-border opacity-50 cursor-not-allowed'
+                          : paymentMethod === method.id
+                            ? 'border-primary bg-primary/5 cursor-pointer'
+                            : 'border-border hover:border-primary/50 cursor-pointer'
                         }`}
                     >
-                      <RadioGroupItem value={method.id} className="mt-1" />
+                      <RadioGroupItem value={method.id} disabled={method.disabled} className="mt-1" />
                       <method.icon className="h-5 w-5 text-muted-foreground shrink-0 mt-0.5" />
                       <div className="flex-1">
                         <div className="font-medium">{method.name}</div>
@@ -451,6 +459,16 @@ export default function CheckoutPage() {
                     A verification call will be made before dispatch to confirm your order. PKR 50 COD fee applies.
                   </p>
                 )}
+
+                <label className="mt-4 flex items-start gap-3 text-sm text-muted-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={whatsappOptIn}
+                    onChange={(e) => setWhatsappOptIn(e.target.checked)}
+                    className="mt-0.5 h-4 w-4"
+                  />
+                  <span>Send my order confirmation and delivery updates on WhatsApp.</span>
+                </label>
               </div>
 
               {/* Order Notes */}
